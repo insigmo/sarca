@@ -90,11 +90,11 @@ jobs:
             rust_target: aarch64-pc-windows-msvc
             bundles: nsis
           - name: macos-arm64
-            os: macos-14
+            os: macos-15
             rust_target: aarch64-apple-darwin
             bundles: dmg
           - name: macos-amd64
-            os: macos-14
+            os: macos-15
             rust_target: x86_64-apple-darwin
             bundles: dmg
 
@@ -299,7 +299,7 @@ jobs:
   ios:
     name: ios-arm64
     needs: sync-crate
-    runs-on: macos-14
+    runs-on: macos-15
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
@@ -328,10 +328,10 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # `tauri ios init` shells out to a brew-installed xcodegen, which now
-      # writes the Xcode 16 project format (objectVersion 77). The image
-      # default on macos-14 is still Xcode 15.4, which refuses to open it
-      # ("a future Xcode project file format"). Pick the newest Xcode on the
-      # runner instead — same step the release workflow's iOS job already has.
+      # writes the Xcode 16 project format (objectVersion 77). An older Xcode
+      # refuses to open it ("a future Xcode project file format"), as the image
+      # default on macos-14 did. Do not rely on the default: pick the newest
+      # Xcode on the runner, same step the release workflow's iOS job has.
       - name: Select Xcode
         run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"

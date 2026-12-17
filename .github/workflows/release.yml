@@ -189,10 +189,10 @@ jobs:
             asset: sarca_windows_amd64
             binary: sarca.exe
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             asset: sarca_macos_arm64
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             asset: sarca_macos_amd64
 
     runs-on: ${{ matrix.os }}
@@ -323,12 +323,12 @@ jobs:
             bundles: nsis
             asset: sarca_client_windows_arm64
           - name: macos-arm64
-            os: macos-14
+            os: macos-15
             rust_target: aarch64-apple-darwin
             bundles: dmg
             asset: sarca_client_macos_arm64
           - name: macos-amd64
-            os: macos-14
+            os: macos-15
             rust_target: x86_64-apple-darwin
             bundles: dmg
             asset: sarca_client_macos_amd64
@@ -624,7 +624,7 @@ jobs:
   # iOS: signed IPA when Apple secrets are configured; otherwise simulator .app zip.
   build-client-ios:
     needs: [version]
-    runs-on: macos-14
+    runs-on: macos-15
     continue-on-error: true
     defaults:
       run:
