@@ -116,7 +116,7 @@ impl ImportsRouter {
         body: Option<Json<ResumeImportSchema>>,
     ) -> ApiResult<Json<ImportJobSchema>> {
         Self::require_superuser(&state, &user)?;
-        let body = body.map(|Json(b)| b).unwrap_or_default();
+        let body = body.map_or_default(|Json(b)| b);
         Ok(Json(ImportService::new(&state).resume(id, body.password.as_deref()).await?.into()))
     }
 

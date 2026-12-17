@@ -107,7 +107,7 @@ fn aggregate_dir_listing(rows: Vec<(String, i64, Option<String>)>, prefix: &str)
             continue;
         };
         let entry_path = format!("{prefix}{name}");
-        let acc = entries.entry(name.clone()).or_default();
+        let acc = entries.entry(name).or_default();
 
         if entry_path == path {
             acc.is_file = true;
@@ -1843,7 +1843,7 @@ mod search_tests {
         storage_with(&db, &["Озёра/лес чужой.jpg"]).await;
 
         assert_eq!(found(&db, storage_id, "Озёра", "лес").await, ["Озёра/Лес.jpg"]);
-        assert!(found(&db, storage_id, "Озёра", "озёра").await.is_empty());
+        assert_eq!(found(&db, storage_id, "Озёра", "озёра").await, Vec::<String>::new());
     }
 
     /// `%` and `_` are characters people put in names, not wildcards.
