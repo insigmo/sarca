@@ -80,6 +80,7 @@
 		"sortDateModified": "تاريخ التعديل",
 		"sortDescending": "تنازلي",
 		"sortFileType": "نوع الملف",
+		"sortLabel": "الترتيب: {{field}} {{arrow}}",
 		"sortName": "الاسم",
 		"sortSize": "الحجم",
 		"trashEmptied": "تم إفراغ سلة المهملات",

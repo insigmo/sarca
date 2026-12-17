@@ -80,6 +80,7 @@
 		"sortDateModified": "Fecha de modificación",
 		"sortDescending": "Descendente",
 		"sortFileType": "Tipo de archivo",
+		"sortLabel": "Ordenar: {{field}} {{arrow}}",
 		"sortName": "Nombre",
 		"sortSize": "Tamaño",
 		"trashEmptied": "Papelera vaciada",

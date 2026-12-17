@@ -80,6 +80,7 @@
 		"sortDateModified": "Date modified",
 		"sortDescending": "Descending",
 		"sortFileType": "File type",
+		"sortLabel": "Sort: {{field}} {{arrow}}",
 		"sortName": "Name",
 		"sortSize": "Size",
 		"trashEmptied": "Trash emptied",

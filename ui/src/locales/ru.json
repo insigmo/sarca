@@ -80,6 +80,7 @@
 		"sortDateModified": "Дата изменения",
 		"sortDescending": "По убыванию",
 		"sortFileType": "Тип файла",
+		"sortLabel": "Сортировка: {{field}} {{arrow}}",
 		"sortName": "Имя",
 		"sortSize": "Размер",
 		"trashEmptied": "Корзина очищена",

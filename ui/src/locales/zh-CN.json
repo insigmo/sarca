@@ -80,6 +80,7 @@
 		"sortDateModified": "修改日期",
 		"sortDescending": "降序",
 		"sortFileType": "文件类型",
+		"sortLabel": "排序：{{field}} {{arrow}}",
 		"sortName": "名称",
 		"sortSize": "大小",
 		"trashEmptied": "回收站已清空",

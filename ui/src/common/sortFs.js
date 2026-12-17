@@ -1,4 +1,5 @@
 import { fileExtensionLabel } from './fileLabel'
+import { t } from './i18n'
 
 /**
  * @typedef {'name' | 'size' | 'mtime' | 'type'} SortField
@@ -80,17 +81,19 @@ export const sortFsElements = (items, field = 'name', dir = 'asc') => {
 }
 
 /**
- * Human label for the current sort control.
+ * Human label for the current sort control, in the interface language.
  * @param {SortField} field
  * @param {SortDir} dir
  */
 export const sortLabel = (field, dir) => {
 	const fields = {
-		name: 'Name',
-		size: 'Size',
-		mtime: 'Date modified',
-		type: 'File type',
+		name: 'files.sortName',
+		size: 'files.sortSize',
+		mtime: 'files.sortDateModified',
+		type: 'files.sortFileType',
 	}
-	const arrow = dir === 'asc' ? '↑' : '↓'
-	return `Sort: ${fields[field] || 'Name'} ${arrow}`
+	return t('files.sortLabel', {
+		field: t(fields[field] || fields.name),
+		arrow: dir === 'asc' ? '↑' : '↓',
+	})
 }
