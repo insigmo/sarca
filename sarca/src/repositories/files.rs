@@ -1,6 +1,7 @@
 use std::{collections::HashMap, path::Path};
 
 use chrono::{Duration as ChronoDuration, Utc};
+use futures::TryStreamExt;
 use sqlx::{QueryBuilder, SqlitePool};
 use uuid::Uuid;
 
@@ -26,6 +27,15 @@ pub const CHUNKS_TABLE: &str = "file_chunks";
 fn next_segment<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     let rest = if prefix.is_empty() { path } else { path.strip_prefix(prefix)? };
     rest.split('/').next().filter(|segment| !segment.is_empty())
+}
+
+/// Lowercase `text` for a case-insensitive comparison in any script.
+///
+/// Folds one character at a time, unlike `str::to_lowercase`, which picks a
+/// different Greek sigma at the end of a word and so would make a query miss
+/// the same letters in the middle of a name.
+fn fold_case(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
 }
 
 fn pick_duplicate_path(path_with_stem: &str, suffix: &str, existing: &[String]) -> String {
@@ -477,26 +487,37 @@ impl<'d> FilesRepository<'d> {
         Ok(aggregate_dir_listing(rows, &prefix))
     }
 
+    /// Files and folders whose path starts with `path` and contains
+    /// `search_path` after it, ignoring case.
+    ///
+    /// The match runs here rather than in SQL because `SQLite`'s `lower()` and
+    /// `LIKE` fold ASCII only. No index is lost by it: a `LIKE '%…%'` reads every
+    /// row of the storage anyway. Rows are streamed, so only the hits are kept.
     pub async fn search(
         &self,
         search_path: &str,
         path: &str,
         storage_id: Uuid,
     ) -> SarcaResult<Vec<SearchFSElement>> {
-        sqlx::query_as(
-            sqlx::AssertSqlSafe(format!(
-                "SELECT
-                    path,
-                    path NOT LIKE '%/' AS is_file
-                FROM {FILES_TABLE}
-                WHERE storage_id = $1 AND deleted_at IS NULL AND lower(path) LIKE lower($2) || '%' || lower($3) || '%'
-            "
-            )),
-        )
+        let prefix = fold_case(path);
+        let needle = fold_case(search_path);
+
+        sqlx::query_as::<_, SearchFSElement>(sqlx::AssertSqlSafe(format!(
+            "SELECT
+                path,
+                path NOT LIKE '%/' AS is_file
+            FROM {FILES_TABLE}
+            WHERE storage_id = $1 AND deleted_at IS NULL"
+        )))
         .bind(storage_id)
-        .bind(path)
-        .bind(search_path)
-        .fetch_all(self.db)
+        .fetch(self.db)
+        .try_filter(|element| {
+            let is_hit = fold_case(&element.path)
+                .strip_prefix(&prefix)
+                .is_some_and(|rest| rest.contains(&needle));
+            std::future::ready(is_hit)
+        })
+        .try_collect()
         .await
         .map_err(|e| {
             tracing::error!("{e}");
@@ -1740,6 +1761,126 @@ mod concurrency_tests {
             assert!(paths.insert(file.path.clone()), "duplicate path assigned: {}", file.path);
         }
         assert_eq!(paths.len(), 8, "every concurrent upload must land on a distinct path");
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    async fn test_pool() -> SqlitePool {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sarca.sqlite");
+        let pool = crate::common::db::pool::get_pool(
+            path.to_str().unwrap(),
+            2,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        crate::startup::init_db(&pool).await;
+        // Keep the tempdir (and its backing file) alive for the pool's lifetime.
+        std::mem::forget(dir);
+        pool
+    }
+
+    async fn storage_with(db: &SqlitePool, paths: &[&str]) -> Uuid {
+        let storage_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO storages (id, name, primary_position) VALUES ($1, $2, 1)")
+            .bind(storage_id)
+            .bind(storage_id.to_string())
+            .execute(db)
+            .await
+            .unwrap();
+        for path in paths {
+            FilesRepository::new(db)
+                .create_file_anyway(InFile::new((*path).to_owned(), 1, storage_id))
+                .await
+                .unwrap();
+        }
+        storage_id
+    }
+
+    /// Paths found, sorted: the query promises no order.
+    async fn found(db: &SqlitePool, storage_id: Uuid, folder: &str, query: &str) -> Vec<String> {
+        let mut paths: Vec<String> = FilesRepository::new(db)
+            .search(query, folder, storage_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|element| element.path)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// `SQLite`'s own `lower()` and `LIKE` fold ASCII only, so a Cyrillic query
+    /// used to find just the names written in the same case.
+    #[tokio::test]
+    async fn search_ignores_case_outside_ascii() {
+        let db = test_pool().await;
+        let storage_id = storage_with(
+            &db,
+            &["Закат на озере.mp4", "Озеро вечером.jpg", "Über uns.txt", "Notes.txt"],
+        )
+        .await;
+
+        let lakes = ["Закат на озере.mp4", "Озеро вечером.jpg"];
+        assert_eq!(found(&db, storage_id, "", "озер").await, lakes);
+        assert_eq!(found(&db, storage_id, "", "ОЗЕР").await, lakes);
+        assert_eq!(found(&db, storage_id, "", "über").await, ["Über uns.txt"]);
+        assert_eq!(found(&db, storage_id, "", "NOTES").await, ["Notes.txt"]);
+    }
+
+    /// The folder only scopes the search: a match inside its own name does not
+    /// count, and nothing outside it or in another storage is returned.
+    #[tokio::test]
+    async fn search_stays_inside_the_folder_and_storage() {
+        let db = test_pool().await;
+        let storage_id =
+            storage_with(&db, &["Озёра/Лес.jpg", "Озёра/Берег.jpg", "Лес.jpg", "Архив/лес.jpg"])
+                .await;
+        storage_with(&db, &["Озёра/лес чужой.jpg"]).await;
+
+        assert_eq!(found(&db, storage_id, "Озёра", "лес").await, ["Озёра/Лес.jpg"]);
+        assert!(found(&db, storage_id, "Озёра", "озёра").await.is_empty());
+    }
+
+    /// `%` and `_` are characters people put in names, not wildcards.
+    #[tokio::test]
+    async fn search_takes_the_query_literally() {
+        let db = test_pool().await;
+        let storage_id = storage_with(
+            &db,
+            &["скидка 50%.png", "скидка 50 руб.png", "my_file.txt", "my file.txt"],
+        )
+        .await;
+
+        assert_eq!(found(&db, storage_id, "", "50%").await, ["скидка 50%.png"]);
+        assert_eq!(found(&db, storage_id, "", "my_f").await, ["my_file.txt"]);
+    }
+
+    #[tokio::test]
+    async fn search_tells_folders_from_files_and_skips_trash() {
+        let db = test_pool().await;
+        let storage_id = storage_with(&db, &["Отпуск/", "отпуск.jpg", "Старый отпуск.jpg"]).await;
+        sqlx::query("UPDATE files SET deleted_at = $1 WHERE path = $2")
+            .bind(Utc::now())
+            .bind("Старый отпуск.jpg")
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let mut elements: Vec<(String, bool)> = FilesRepository::new(&db)
+            .search("ОТПУСК", "", storage_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|element| (element.path, element.is_file))
+            .collect();
+        elements.sort();
+
+        assert_eq!(elements, [("Отпуск/".to_owned(), false), ("отпуск.jpg".to_owned(), true)]);
     }
 }
 
