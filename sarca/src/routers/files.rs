@@ -732,8 +732,18 @@ impl FilesRouter {
             content_disposition_value(if want_inline { "inline" } else { "attachment" }, filename);
         let active = is_active_content(&content_type);
 
-        let range =
-            parse_bytes_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok()), file_size);
+        let etag = content_etag(file.id, file_size, chunks.iter().map(|c| c.id));
+        // `If-Range` asks for the range only if the file is still the version
+        // the client already holds part of; otherwise it must get the whole
+        // file, never bytes of a new version spliced onto an old one. We send
+        // no `Last-Modified`, so a date there can never match either.
+        let range_still_valid =
+            headers.get(header::IF_RANGE).is_none_or(|v| v.as_bytes() == etag.as_bytes());
+        let range = if range_still_valid {
+            parse_bytes_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok()), file_size)
+        } else {
+            Ok(None)
+        };
 
         let (start, end, status) = match range {
             Ok(None) => (0u64, file_size.saturating_sub(1), StatusCode::OK),
@@ -755,6 +765,7 @@ impl FilesRouter {
             headers_mut.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
             headers_mut.insert(header::CONTENT_DISPOSITION, disposition);
             headers_mut.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+            headers_mut.insert(header::ETAG, etag);
             headers_mut.insert(header::CONTENT_LENGTH, "0".parse().unwrap());
             apply_user_content_headers(headers_mut, active);
             return Ok(response);
@@ -887,6 +898,7 @@ impl FilesRouter {
         headers_mut.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
         headers_mut.insert(header::CONTENT_DISPOSITION, disposition);
         headers_mut.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+        headers_mut.insert(header::ETAG, etag);
         headers_mut.insert(header::CONTENT_LENGTH, content_length.to_string().parse().unwrap());
         if status == StatusCode::PARTIAL_CONTENT {
             headers_mut.insert(
@@ -1549,6 +1561,55 @@ pub(crate) async fn warm_first_chunk(
     )
     .await
     .map(|_| ())
+}
+
+/// Strong `ETag` for the bytes a file row serves right now.
+///
+/// Derived from the row id, its size and the ids of its chunks. Replacing a
+/// file's content keeps the row id but moves the old chunks to the trash and
+/// stores new ones, so the tag changes exactly when the bytes can. A client
+/// resuming a download compares it to tell "the rest of the same file" from
+/// "a newer version that happens to share the path".
+fn content_etag(
+    file_id: Uuid,
+    size: u64,
+    chunk_ids: impl IntoIterator<Item = Uuid>,
+) -> axum::http::HeaderValue {
+    use std::fmt::Write as _;
+
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(file_id.as_bytes());
+    hasher.update(size.to_le_bytes());
+    for id in chunk_ids {
+        hasher.update(id.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let hex = digest[..16].iter().fold(String::with_capacity(32), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    });
+    axum::http::HeaderValue::from_str(&format!("\"{hex}\"")).expect("hex is a valid header value")
+}
+
+#[cfg(test)]
+mod content_etag_tests {
+    use uuid::Uuid;
+
+    use super::content_etag;
+
+    #[test]
+    fn the_tag_changes_with_the_chunks_and_only_with_them() {
+        let file = Uuid::new_v4();
+        let chunks = [Uuid::new_v4(), Uuid::new_v4()];
+        let tag = content_etag(file, 10, chunks);
+        assert_eq!(tag, content_etag(file, 10, chunks));
+        assert!(tag.to_str().unwrap().starts_with('"') && tag.to_str().unwrap().ends_with('"'));
+        assert_ne!(tag, content_etag(file, 10, [chunks[0], Uuid::new_v4()]));
+        assert_ne!(tag, content_etag(file, 11, chunks));
+        assert_ne!(tag, content_etag(Uuid::new_v4(), 10, chunks));
+    }
 }
 
 /// Same as [`ensure_chunk_cached`] but streams straight from Telegram (used for ZIP
