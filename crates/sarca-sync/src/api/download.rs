@@ -1,29 +1,39 @@
 //! Segmented, resumable file download.
 //!
-//! A file the server answers with `206` is fetched as up to
-//! [`PARALLEL_DOWNLOAD_PARTS`] byte ranges, all written at their final offsets
-//! into one preallocated partial file next to the destination, and renamed into
-//! place once every range is on disk. Three properties follow from that layout:
+//! A file the server answers with `206` is fetched as byte ranges by up to
+//! [`MAX_PARALLEL_RANGES`] workers, all writing at their final offsets into one
+//! preallocated partial file next to the destination, which is renamed into
+//! place once every range is on disk. Four properties follow from that layout:
 //!
-//! - **A range that fails is retried on its own.** A dropped connection, a stall
-//!   or a gateway error re-requests only the bytes that range still lacks, with
-//!   exponential backoff. The retry budget counts consecutive failures that
-//!   delivered nothing, so a flaky link that keeps making progress finishes.
+//! - **Ranges follow the server's chunks.** The server stores a file in
+//!   Telegram chunks (20 MiB by default) and has to fetch a whole chunk to
+//!   serve any byte of it. Ranges are cut only on chunk boundaries, so two
+//!   workers never wait on the same chunk and each one keeps a distinct chunk
+//!   fetch going on the server.
+//! - **An idle worker takes over half of the slowest range.** When its own
+//!   range is done and no other is waiting, a worker splits the range with the
+//!   most bytes left at the chunk boundary nearest its middle and fetches the
+//!   back half. The worker it took from stops at the new end. One slow chunk
+//!   (a cold replica, a Telegram retry) then delays only its own share instead
+//!   of the whole file.
+//! - **A range that fails is retried on its own.** A dropped connection, a
+//!   stall or a gateway error re-requests only the bytes that range still
+//!   lacks, with exponential backoff. The retry budget counts consecutive
+//!   failures that delivered nothing, so a flaky link that keeps making
+//!   progress finishes.
 //! - **A download that fails can resume.** Each range records how far it got in
 //!   a small state file, but only after those bytes are synced to disk, so the
 //!   record never claims data that a crash could lose. The next attempt reuses
 //!   the partial when the server still serves the same content, which its
-//!   `ETag` proves; anything else starts over.
-//! - **No assembly step.** The ranges are not copied into the destination
-//!   afterwards, so a download writes each byte once and needs the file's size
-//!   in free space, not twice that.
+//!   `ETag` proves; anything else starts over. There is no assembly step: each
+//!   byte is written once, and a download needs the file's size in free space.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use futures::{StreamExt, TryStreamExt};
-use reqwest::header::{CONTENT_RANGE, ETAG, RANGE};
+use reqwest::header::{HeaderMap, CONTENT_RANGE, ETAG, RANGE};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -31,10 +41,31 @@ use tokio::sync::Mutex;
 use tracing::warn;
 use uuid::Uuid;
 
-use super::{
-    failure_scope, next_frame_before_idle, FailureScope, SarcaApi, PARALLEL_DOWNLOAD_PARTS,
-    PARALLEL_DOWNLOAD_THRESHOLD_BYTES, TRANSFER_MAX_TIMEOUT,
-};
+use super::{failure_scope, next_frame_before_idle, FailureScope, SarcaApi, TRANSFER_MAX_TIMEOUT};
+
+/// Most ranges of one file fetched at once. Each one keeps a Telegram chunk
+/// fetch going on the server, and the server's uplink stops gaining at about
+/// this many.
+const MAX_PARALLEL_RANGES: u64 = 4;
+
+/// Smallest download that keeps a resume record. Below this, starting over
+/// costs less than the bookkeeping.
+const RESUME_MIN_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Response header in which the server names the chunk size of the file.
+/// Mirrors `CHUNK_SIZE_HEADER` in the server's `routers/files.rs`.
+const CHUNK_SIZE_HEADER: &str = "x-sarca-chunk-size";
+
+/// Chunk size assumed when the server does not name one: its default
+/// (`TELEGRAM_CHUNK_SIZE_MB`). A wrong guess only costs some parallelism.
+const DEFAULT_CHUNK_SIZE: u64 = 20 * 1024 * 1024;
+
+/// Bounds a named chunk size must fall in to be believed.
+const CHUNK_SIZE_RANGE: std::ops::RangeInclusive<u64> = 64 * 1024..=2 * 1024 * 1024 * 1024;
+
+/// Smallest piece a split may hand to another worker. A sliver is not worth
+/// a new request.
+const MIN_SPLIT_BYTES: u64 = 1024 * 1024;
 
 /// Suffix of the partial file a download writes into before the final rename.
 const PARTIAL_SUFFIX: &str = ".sarca-dl";
@@ -84,6 +115,30 @@ pub fn is_download_scratch_file(path: &Path) -> bool {
         || name.contains(LEGACY_PART_MARKER)
 }
 
+/// What the size probe learned about the file, beyond its length.
+#[derive(Debug, Clone)]
+pub(super) struct ProbeInfo {
+    /// Strong validator, if the server sent one. Without it a download cannot
+    /// resume.
+    etag: Option<String>,
+    chunk_size: u64,
+}
+
+impl ProbeInfo {
+    pub(super) fn from_headers(headers: &HeaderMap) -> Self {
+        let chunk_size = headers
+            .get(CHUNK_SIZE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|n| CHUNK_SIZE_RANGE.contains(n))
+            .unwrap_or(DEFAULT_CHUNK_SIZE);
+        Self {
+            etag: strong_etag(headers),
+            chunk_size,
+        }
+    }
+}
+
 /// One byte range of the file: `[start, end)`, with everything before `pos`
 /// already written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,12 +146,6 @@ struct Segment {
     start: u64,
     pos: u64,
     end: u64,
-}
-
-impl Segment {
-    fn is_done(&self) -> bool {
-        self.pos >= self.end
-    }
 }
 
 /// What a resumed download must match to reuse its partial file.
@@ -170,26 +219,50 @@ impl ScratchPaths {
     }
 }
 
-/// Splits a fresh download into at most [`PARALLEL_DOWNLOAD_PARTS`] ranges, one
-/// per [`PARALLEL_DOWNLOAD_THRESHOLD_BYTES`] of file, so a small file is a
-/// single range.
-fn plan_segments(total_len: u64) -> Vec<Segment> {
-    let parts = PARALLEL_DOWNLOAD_PARTS
-        .min(total_len.div_ceil(PARALLEL_DOWNLOAD_THRESHOLD_BYTES))
-        .max(1);
-    let part_size = total_len.div_ceil(parts);
+/// Number of chunks of `chunk_size` in a file of `total_len` bytes.
+fn chunk_count(total_len: u64, chunk_size: u64) -> u64 {
+    total_len.div_ceil(chunk_size).max(1)
+}
+
+/// How many workers a file is worth: one per chunk, up to
+/// [`MAX_PARALLEL_RANGES`].
+fn worker_count(total_len: u64, chunk_size: u64) -> usize {
+    MAX_PARALLEL_RANGES.min(chunk_count(total_len, chunk_size)) as usize
+}
+
+/// Splits a fresh download into one range per worker, each a whole number of
+/// chunks and as even as whole chunks allow.
+fn plan_segments(total_len: u64, chunk_size: u64) -> Vec<Segment> {
+    let chunks = chunk_count(total_len, chunk_size);
+    let parts = worker_count(total_len, chunk_size) as u64;
+    let boundary = |i: u64| (i * chunks / parts * chunk_size).min(total_len);
     (0..parts)
-        .map(|i| {
-            let start = i * part_size;
-            let end = (start + part_size).min(total_len);
-            Segment {
-                start,
-                pos: start,
-                end,
-            }
+        .map(|i| Segment {
+            start: boundary(i),
+            pos: boundary(i),
+            end: boundary(i + 1),
         })
         .filter(|s| s.start < s.end)
         .collect()
+}
+
+/// Where to split the unwritten part `[pos, end)` of a range for another
+/// worker: the chunk boundary nearest its middle that lies past `pos` and
+/// hands over at least [`MIN_SPLIT_BYTES`], or `None` when no boundary does.
+/// The worker keeps everything before the boundary, however little that is:
+/// a range crawling through one slow chunk should lose the chunks after it.
+fn split_point(pos: u64, end: u64, chunk_size: u64) -> Option<u64> {
+    if end <= pos {
+        return None;
+    }
+    let mid = pos + (end - pos) / 2;
+    let below = mid / chunk_size * chunk_size;
+    let above = below.saturating_add(chunk_size);
+    [below, above]
+        .into_iter()
+        .filter(|&b| b > pos)
+        .filter(|&b| b.saturating_add(MIN_SPLIT_BYTES) <= end)
+        .min_by_key(|&b| b.abs_diff(mid))
 }
 
 /// Delay before retry number `attempt` (0-based): doubling from
@@ -227,7 +300,7 @@ fn is_retryable(err: &anyhow::Error) -> bool {
 /// The strong validator from a response, if it has one. A weak `W/` tag
 /// promises only equivalent content, not identical bytes, so it cannot vouch
 /// for splicing two responses together.
-fn strong_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
+fn strong_etag(headers: &HeaderMap) -> Option<String> {
     headers
         .get(ETAG)
         .and_then(|v| v.to_str().ok())
@@ -354,18 +427,98 @@ async fn persist_state(path: &Path, state: &ResumeState) -> Result<()> {
     Ok(())
 }
 
-/// Shared between the ranges of one download.
-struct Progress {
+/// The in-memory side of a range, next to its record in [`ResumeState`].
+#[derive(Debug, Clone, Copy)]
+struct Live {
+    /// Everything before this is written or about to be by the range's
+    /// worker; a split must land after it. Ahead of the durable `pos`.
+    pos: u64,
+    /// Whether a worker is fetching this range right now.
+    owned: bool,
+}
+
+/// Every range of one download, shared by its workers.
+///
+/// `state.segments[i].end` is where range `i` currently ends: a split moves
+/// it back, and the worker fetching it reads it before every write.
+struct Table {
     state: ResumeState,
+    live: Vec<Live>,
     /// Where to persist the record, or `None` when this download cannot resume
     /// (no validator, or too small to be worth it).
     state_path: Option<PathBuf>,
+    chunk_size: u64,
 }
 
-impl Progress {
+impl Table {
+    fn new(state: ResumeState, state_path: Option<PathBuf>, chunk_size: u64) -> Self {
+        let live = state
+            .segments
+            .iter()
+            .map(|s| Live {
+                pos: s.pos,
+                owned: false,
+            })
+            .collect();
+        Self {
+            state,
+            live,
+            state_path,
+            chunk_size,
+        }
+    }
+
+    fn end(&self, idx: usize) -> u64 {
+        self.state.segments[idx].end
+    }
+
+    /// Hands an idle worker its next range: one nobody is fetching first,
+    /// otherwise the back half of the range with the most bytes left.
+    fn claim(&mut self) -> Option<usize> {
+        let waiting =
+            (0..self.live.len()).find(|&i| !self.live[i].owned && self.live[i].pos < self.end(i));
+        if let Some(i) = waiting {
+            self.live[i].owned = true;
+            return Some(i);
+        }
+        let (victim, split) = (0..self.live.len())
+            .filter(|&i| self.live[i].owned)
+            .filter_map(|i| {
+                split_point(self.live[i].pos, self.end(i), self.chunk_size).map(|at| (i, at))
+            })
+            .max_by_key(|&(i, _)| self.end(i) - self.live[i].pos)?;
+        let old_end = self.end(victim);
+        self.state.segments[victim].end = split;
+        self.state.segments.push(Segment {
+            start: split,
+            pos: split,
+            end: old_end,
+        });
+        self.live.push(Live {
+            pos: split,
+            owned: true,
+        });
+        Some(self.live.len() - 1)
+    }
+
+    fn release(&mut self, idx: usize) {
+        self.live[idx].owned = false;
+    }
+
+    /// Range `idx` holds `len` new bytes at `pos`: how many of them are still
+    /// its to write, and its current end. Claims them, so a split cannot hand
+    /// them to another worker.
+    fn advance(&mut self, idx: usize, pos: u64, len: u64) -> (u64, u64) {
+        let end = self.end(idx);
+        let take = len.min(end.saturating_sub(pos));
+        self.live[idx].pos = pos + take;
+        (take, end)
+    }
+
     /// Records that range `idx` has everything before `durable_pos` on disk.
     async fn record(&mut self, idx: usize, durable_pos: u64) {
         let seg = &mut self.state.segments[idx];
+        let durable_pos = durable_pos.min(seg.end);
         if durable_pos <= seg.pos {
             return;
         }
@@ -380,13 +533,13 @@ impl Progress {
     }
 }
 
-/// Context every range of one download shares.
+/// Context every worker of one download shares.
 struct Job<'a> {
     url: &'a str,
     total_len: u64,
     etag: Option<&'a str>,
     partial: &'a Path,
-    progress: &'a Mutex<Progress>,
+    table: &'a Mutex<Table>,
 }
 
 impl SarcaApi {
@@ -396,13 +549,15 @@ impl SarcaApi {
         &self,
         url: &str,
         total_len: u64,
-        etag: Option<String>,
+        probed: ProbeInfo,
         dest: &Path,
     ) -> Result<()> {
         let paths = ScratchPaths::for_dest(dest)?;
-        let resumable_etag = etag
+        let chunk_size = probed.chunk_size;
+        let resumable_etag = probed
+            .etag
             .as_deref()
-            .filter(|_| total_len >= PARALLEL_DOWNLOAD_THRESHOLD_BYTES);
+            .filter(|_| total_len >= RESUME_MIN_BYTES);
 
         let resumed = match resumable_etag {
             Some(tag) => load_resume(&paths, url, total_len, tag).await,
@@ -422,42 +577,34 @@ impl SarcaApi {
             None => {
                 paths.discard().await;
                 create_partial(&paths.partial, total_len).await?;
-                plan_segments(total_len)
+                plan_segments(total_len, chunk_size)
             }
         };
 
-        let progress = Mutex::new(Progress {
-            state: ResumeState {
+        let table = Mutex::new(Table::new(
+            ResumeState {
                 version: RESUME_STATE_VERSION,
                 url: url.to_owned(),
                 total_len,
                 etag: resumable_etag.unwrap_or_default().to_owned(),
-                segments: segments.clone(),
+                segments,
             },
-            state_path: resumable_etag.map(|_| paths.state.clone()),
-        });
+            resumable_etag.map(|_| paths.state.clone()),
+            chunk_size,
+        ));
         let job = Job {
             url,
             total_len,
-            etag: etag.as_deref(),
+            etag: probed.etag.as_deref(),
             partial: &paths.partial,
-            progress: &progress,
+            table: &table,
         };
 
-        let pending: Vec<(usize, Segment)> = segments
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, s)| !s.is_done())
-            .collect();
-        let width = pending.len().max(1);
-        let fetched = futures::stream::iter(pending.into_iter().map(|(idx, seg)| {
-            let job = &job;
-            async move { self.fetch_segment(job, idx, seg).await }
-        }))
-        .buffer_unordered(width)
-        .try_collect::<Vec<()>>()
-        .await;
+        let workers = worker_count(total_len, chunk_size);
+        let fetched = futures::stream::iter((0..workers).map(|_| self.run_worker(&job)))
+            .buffer_unordered(workers)
+            .try_collect::<Vec<()>>()
+            .await;
 
         if let Err(e) = fetched {
             let changed = e.chain().any(|c| c.is::<ContentChanged>());
@@ -468,6 +615,13 @@ impl SarcaApi {
         }
 
         let finish = async {
+            let unfinished = {
+                let table = table.lock().await;
+                table.state.segments.iter().any(|s| s.pos < s.end)
+            };
+            if unfinished {
+                bail!("download of {} stopped with ranges missing", dest.display());
+            }
             let file = tokio::fs::OpenOptions::new()
                 .write(true)
                 .open(&paths.partial)
@@ -494,25 +648,42 @@ impl SarcaApi {
         finish
     }
 
-    /// Fetches what range `idx` still lacks, retrying on link trouble.
-    async fn fetch_segment(&self, job: &Job<'_>, idx: usize, mut seg: Segment) -> Result<()> {
+    /// One worker: fetches ranges until none is left to take.
+    async fn run_worker(&self, job: &Job<'_>) -> Result<()> {
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
             .open(job.partial)
             .await
             .with_context(|| format!("open {}", job.partial.display()))?;
+        loop {
+            let Some(idx) = job.table.lock().await.claim() else {
+                return Ok(());
+            };
+            self.fetch_segment(job, idx, &mut file).await?;
+            job.table.lock().await.release(idx);
+        }
+    }
+
+    /// Fetches what range `idx` still lacks, retrying on link trouble.
+    async fn fetch_segment(
+        &self,
+        job: &Job<'_>,
+        idx: usize,
+        file: &mut tokio::fs::File,
+    ) -> Result<()> {
+        let mut pos = job.table.lock().await.live[idx].pos;
         let mut failures = 0u32;
         loop {
-            let before = seg.pos;
-            let result = self.stream_range(job, idx, &mut seg, &mut file).await;
+            let before = pos;
+            let result = self.stream_range(job, idx, &mut pos, file).await;
             // Whatever arrived is kept, success or not: sync it and record it
             // so a crash during the backoff below does not lose it.
-            let synced = checkpoint(&mut file, job, idx, seg.pos).await;
+            let synced = checkpoint(file, job, idx, pos).await;
             match result {
                 Ok(()) => return synced,
                 Err(e) => {
                     synced?;
-                    if seg.pos > before {
+                    if pos > before {
                         failures = 0;
                     }
                     if !is_retryable(&e) || failures >= SEGMENT_MAX_RETRIES {
@@ -522,8 +693,7 @@ impl SarcaApi {
                     failures += 1;
                     warn!(
                         url = job.url,
-                        range_start = seg.pos,
-                        range_end = seg.end,
+                        range_start = pos,
                         attempt = failures,
                         delay_ms = delay.as_millis() as u64,
                         error = %format!("{e:#}"),
@@ -535,19 +705,21 @@ impl SarcaApi {
         }
     }
 
-    /// One request for `[seg.pos, seg.end)`, written at its offset. Advances
-    /// `seg.pos` as bytes land, and checkpoints every [`CHECKPOINT_BYTES`].
+    /// One request for range `idx` from `pos` to its current end, written at
+    /// its offset. Advances `pos` as bytes land, checkpoints every
+    /// [`CHECKPOINT_BYTES`], and stops early when a split moves the end back.
     async fn stream_range(
         &self,
         job: &Job<'_>,
         idx: usize,
-        seg: &mut Segment,
+        pos: &mut u64,
         file: &mut tokio::fs::File,
     ) -> Result<()> {
-        if seg.is_done() {
+        let end = job.table.lock().await.end(idx);
+        if *pos >= end {
             return Ok(());
         }
-        let range = format!("bytes={}-{}", seg.pos, seg.end - 1);
+        let range = format!("bytes={}-{}", *pos, end - 1);
         let resp = self
             .send_authed("GET", job.url, |client, version| {
                 client
@@ -580,29 +752,39 @@ impl SarcaApi {
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range);
         match content_range {
-            Some((start, _, total)) if start == seg.pos && total == job.total_len => {}
+            Some((start, _, total)) if start == *pos && total == job.total_len => {}
             Some((_, _, total)) if total != job.total_len => {
                 return Err(anyhow::Error::new(ContentChanged));
             }
             other => bail!("server answered range {range} with Content-Range {other:?}"),
         }
 
-        file.seek(std::io::SeekFrom::Start(seg.pos)).await?;
+        file.seek(std::io::SeekFrom::Start(*pos)).await?;
         let mut since_checkpoint = 0u64;
         let mut stream = resp.bytes_stream();
         while let Some(frame) = next_frame_before_idle(&mut stream, "download").await? {
-            let room = seg.end - seg.pos;
-            let take = (frame.len() as u64).min(room) as usize;
-            file.write_all(&frame[..take]).await?;
-            seg.pos += take as u64;
-            since_checkpoint += take as u64;
-            if since_checkpoint >= CHECKPOINT_BYTES {
-                checkpoint(file, job, idx, seg.pos).await?;
-                since_checkpoint = 0;
+            let (take, end) = job
+                .table
+                .lock()
+                .await
+                .advance(idx, *pos, frame.len() as u64);
+            if take > 0 {
+                file.write_all(&frame[..take as usize]).await?;
+                *pos += take;
+                since_checkpoint += take;
+                if since_checkpoint >= CHECKPOINT_BYTES {
+                    checkpoint(file, job, idx, *pos).await?;
+                    since_checkpoint = 0;
+                }
             }
-            if seg.is_done() {
+            if *pos >= end {
+                // Done, or another worker now owns the rest: dropping the
+                // response closes this request early, which is the point.
                 return Ok(());
             }
+        }
+        if *pos >= job.table.lock().await.end(idx) {
+            return Ok(());
         }
         Err(anyhow::Error::new(RangeEndedEarly))
     }
@@ -612,19 +794,21 @@ impl SarcaApi {
 async fn checkpoint(file: &mut tokio::fs::File, job: &Job<'_>, idx: usize, pos: u64) -> Result<()> {
     file.flush().await?;
     file.sync_data().await?;
-    job.progress.lock().await.record(idx, pos).await;
+    job.table.lock().await.record(idx, pos).await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::sync::{Arc, Mutex as StdMutex};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
-    const TOTAL: usize = PARALLEL_DOWNLOAD_THRESHOLD_BYTES as usize;
+    const MIB: usize = 1024 * 1024;
+    const TOTAL: usize = RESUME_MIN_BYTES as usize;
 
     fn payload(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
@@ -637,6 +821,8 @@ mod tests {
         Full,
         /// Promise the full range but close after this many body bytes.
         CutAfter(usize),
+        /// Serve the range slowly: 64 KiB every 50 ms.
+        Trickle,
         /// Answer `500` with no body.
         ServerError,
     }
@@ -647,12 +833,20 @@ mod tests {
         ranges: Arc<StdMutex<Vec<(usize, usize)>>>,
     }
 
+    impl TestServer {
+        /// Every request after the size probe.
+        fn fetches(&self) -> Vec<(usize, usize)> {
+            self.ranges.lock().unwrap()[1..].to_vec()
+        }
+    }
+
     /// A bare HTTP/1.1 server over `data`. `decide` picks the reply for the
-    /// request number `n` (0 is the probe) and its range; `etag` is sent on
-    /// every answer when set.
+    /// request number `n` (0 is the probe) and its range. `etag` and `chunk`
+    /// are sent on every answer when set.
     async fn serve(
         data: Vec<u8>,
         etag: Option<&'static str>,
+        chunk: Option<usize>,
         decide: impl Fn(usize, usize, usize) -> Reply + Send + Sync + 'static,
     ) -> TestServer {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -688,7 +882,6 @@ mod tests {
                         seen.push((start, end));
                         seen.len() - 1
                     };
-                    let etag_line = etag.map(|t| format!("ETag: {t}\r\n")).unwrap_or_default();
                     let reply = decide(number, start, end);
                     if let Reply::ServerError = reply {
                         let _ = sock
@@ -698,18 +891,36 @@ mod tests {
                             .await;
                         return;
                     }
+                    let mut extra = String::new();
+                    if let Some(tag) = etag {
+                        extra.push_str(&format!("ETag: {tag}\r\n"));
+                    }
+                    if let Some(size) = chunk {
+                        extra.push_str(&format!("{CHUNK_SIZE_HEADER}: {size}\r\n"));
+                    }
                     let slice = &data[start..=end];
                     let header = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\n{etag_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         data.len(),
                         slice.len()
                     );
                     let _ = sock.write_all(header.as_bytes()).await;
-                    let body = match reply {
-                        Reply::CutAfter(n) => &slice[..n.min(slice.len())],
-                        _ => slice,
-                    };
-                    let _ = sock.write_all(body).await;
+                    match reply {
+                        Reply::CutAfter(n) => {
+                            let _ = sock.write_all(&slice[..n.min(slice.len())]).await;
+                        }
+                        Reply::Trickle => {
+                            for piece in slice.chunks(64 * 1024) {
+                                if sock.write_all(piece).await.is_err() {
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                        }
+                        _ => {
+                            let _ = sock.write_all(slice).await;
+                        }
+                    }
                     let _ = sock.shutdown().await;
                 });
             }
@@ -734,6 +945,10 @@ mod tests {
         names
     }
 
+    fn segment(start: u64, pos: u64, end: u64) -> Segment {
+        Segment { start, pos, end }
+    }
+
     #[test]
     fn scratch_files_are_recognised_and_user_files_are_not() {
         assert!(is_download_scratch_file(Path::new("a/clip.mp4.sarca-dl")));
@@ -748,22 +963,72 @@ mod tests {
     }
 
     #[test]
-    fn plan_covers_the_file_exactly_once() {
+    fn plan_cuts_whole_chunks_and_covers_the_file_once() {
+        let chunk = DEFAULT_CHUNK_SIZE;
         for total in [
-            1u64,
+            1,
             5,
-            TOTAL as u64,
-            TOTAL as u64 * 3 + 7,
-            TOTAL as u64 * 40,
+            chunk - 1,
+            chunk,
+            chunk + 1,
+            chunk * 3 + 7,
+            chunk * 5,
+            chunk * 40,
         ] {
-            let segs = plan_segments(total);
-            assert!(!segs.is_empty() && segs.len() as u64 <= PARALLEL_DOWNLOAD_PARTS);
+            let segs = plan_segments(total, chunk);
+            assert_eq!(segs.len(), worker_count(total, chunk), "{total}: {segs:?}");
             assert_eq!(segs[0].start, 0);
             assert_eq!(segs.last().unwrap().end, total);
             for pair in segs.windows(2) {
                 assert_eq!(pair[0].end, pair[1].start, "ranges must abut: {segs:?}");
+                assert_eq!(pair[0].end % chunk, 0, "cut off a chunk boundary: {segs:?}");
             }
         }
+        // Five chunks over four workers: one range gets two, as late as possible.
+        let ends: Vec<u64> = plan_segments(chunk * 5, chunk)
+            .iter()
+            .map(|s| s.end / chunk)
+            .collect();
+        assert_eq!(ends, vec![1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn a_split_lands_on_the_chunk_boundary_nearest_the_middle() {
+        let mb = MIB as u64;
+        assert_eq!(split_point(0, 8 * mb, 2 * mb), Some(4 * mb));
+        assert_eq!(split_point(0, 20 * mb, 8 * mb), Some(8 * mb));
+        assert_eq!(split_point(3 * mb, 9 * mb, 2 * mb), Some(6 * mb));
+        // A range that has barely started still loses the chunks after its own.
+        assert_eq!(split_point(10, 2 * mb, mb), Some(mb));
+        // No boundary strictly inside, or none handing over a megabyte.
+        assert_eq!(split_point(mb, 2 * mb, 2 * mb), None);
+        assert_eq!(split_point(0, 2 * mb + 10, 2 * mb), None);
+        assert_eq!(split_point(5, 5, 2 * mb), None);
+    }
+
+    #[test]
+    fn an_idle_worker_takes_a_waiting_range_before_stealing() {
+        let mb = MIB as u64;
+        let state = ResumeState {
+            version: RESUME_STATE_VERSION,
+            url: String::new(),
+            total_len: 12 * mb,
+            etag: String::new(),
+            segments: vec![segment(0, 0, 8 * mb), segment(8 * mb, 8 * mb, 12 * mb)],
+        };
+        let mut table = Table::new(state, None, mb);
+        assert_eq!(table.claim(), Some(0));
+        assert_eq!(table.claim(), Some(1));
+        table.advance(0, 0, mb);
+        table.advance(1, 8 * mb, mb);
+
+        // Both busy: the one with more left (range 0, 7 MiB) is split.
+        assert_eq!(table.claim(), Some(2));
+        assert_eq!(table.end(0), 4 * mb);
+        assert_eq!(table.state.segments[2], segment(4 * mb, 4 * mb, 8 * mb));
+
+        // The victim's own next bytes stop at the new end.
+        assert_eq!(table.advance(0, 4 * mb - 10, 64), (10, 4 * mb));
     }
 
     #[test]
@@ -779,20 +1044,62 @@ mod tests {
         assert_eq!(parse_content_range("bytes */10"), None);
     }
 
+    #[test]
+    fn a_chunk_size_outside_reason_falls_back_to_the_default() {
+        let mut h = HeaderMap::new();
+        h.insert(CHUNK_SIZE_HEADER, "1048576".parse().unwrap());
+        assert_eq!(ProbeInfo::from_headers(&h).chunk_size, MIB as u64);
+        h.insert(CHUNK_SIZE_HEADER, "0".parse().unwrap());
+        assert_eq!(ProbeInfo::from_headers(&h).chunk_size, DEFAULT_CHUNK_SIZE);
+        assert_eq!(
+            ProbeInfo::from_headers(&HeaderMap::new()).chunk_size,
+            DEFAULT_CHUNK_SIZE
+        );
+    }
+
+    /// Four chunks, four ranges fetched at once, reassembled in byte order.
+    #[tokio::test]
+    async fn ranges_are_fetched_in_parallel_and_land_in_order() {
+        let data = payload(TOTAL);
+        let server = serve(data.clone(), Some("\"v1\""), Some(2 * MIB), |_, _, _| {
+            Reply::Full
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("big.bin");
+        let api = SarcaApi::new(&server.url, "t");
+        api.download_to(Uuid::nil(), "big.bin", &dest)
+            .await
+            .expect("download must succeed");
+
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), data);
+        assert_eq!(entries(dir.path()), vec!["big.bin".to_owned()]);
+        let mut starts: Vec<usize> = server.fetches().iter().map(|r| r.0).collect();
+        starts.sort_unstable();
+        assert_eq!(starts, vec![0, 2 * MIB, 4 * MIB, 6 * MIB]);
+    }
+
     /// A range whose connection drops mid-body is re-requested from where it
     /// stopped, and the download still produces the exact bytes.
     #[tokio::test]
     async fn a_range_that_drops_is_retried_from_where_it_stopped() {
-        let data = payload(TOTAL * 2);
-        let cut_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let data = payload(TOTAL);
+        let cut_once = Arc::new(AtomicBool::new(false));
         let flag = cut_once.clone();
-        let server = serve(data.clone(), Some("\"v1\""), move |n, _, _| {
-            if n > 0 && !flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                Reply::CutAfter(1_500_000)
-            } else {
-                Reply::Full
-            }
-        })
+        // 2 MiB chunks: every range is one chunk, so nothing can be split and
+        // the only repeat request is the retry.
+        let server = serve(
+            data.clone(),
+            Some("\"v1\""),
+            Some(2 * MIB),
+            move |n, _, _| {
+                if n > 0 && !flag.swap(true, SeqCst) {
+                    Reply::CutAfter(1_500_000)
+                } else {
+                    Reply::Full
+                }
+            },
+        )
         .await;
 
         let dir = tempfile::tempdir().unwrap();
@@ -804,15 +1111,44 @@ mod tests {
 
         assert_eq!(tokio::fs::read(&dest).await.unwrap(), data);
         assert_eq!(entries(dir.path()), vec!["big.bin".to_owned()]);
-        let ranges = server.ranges.lock().unwrap().clone();
-        // Two 8 MiB ranges; whichever one was cut resumes 1.5 MB into itself.
-        let resumed_mid_range = ranges
-            .iter()
-            .skip(1)
-            .any(|&(start, _)| start == 1_500_000 || start == TOTAL + 1_500_000);
+        let fetches = server.fetches();
+        assert_eq!(fetches.len(), 5, "four ranges and one retry: {fetches:?}");
         assert!(
-            resumed_mid_range,
-            "the retry must ask only for the missing tail: {ranges:?}"
+            fetches
+                .iter()
+                .any(|&(start, _)| start % (2 * MIB) == 1_500_000),
+            "the retry must ask only for the missing tail: {fetches:?}"
+        );
+    }
+
+    /// A worker that finishes early takes over the back half of a slow range,
+    /// on a chunk boundary.
+    #[tokio::test]
+    async fn an_idle_worker_takes_over_half_of_a_slow_range() {
+        let data = payload(TOTAL);
+        // 1 MiB chunks, four 2 MiB ranges; the first one crawls.
+        let server = serve(data.clone(), Some("\"v1\""), Some(MIB), |n, start, _| {
+            if n > 0 && start == 0 {
+                Reply::Trickle
+            } else {
+                Reply::Full
+            }
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("big.bin");
+        let api = SarcaApi::new(&server.url, "t");
+        api.download_to(Uuid::nil(), "big.bin", &dest)
+            .await
+            .expect("download must succeed");
+
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), data);
+        assert_eq!(entries(dir.path()), vec!["big.bin".to_owned()]);
+        let fetches = server.fetches();
+        assert!(
+            fetches.contains(&(MIB, 2 * MIB - 1)),
+            "the slow range's second chunk must be taken over: {fetches:?}"
         );
     }
 
@@ -821,16 +1157,16 @@ mod tests {
     #[tokio::test]
     async fn a_failed_download_resumes_instead_of_starting_over() {
         let data = payload(TOTAL);
-        let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let healthy = Arc::new(AtomicBool::new(false));
         let gate = healthy.clone();
-        let served_cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let served_cut = Arc::new(AtomicBool::new(false));
         let cut = served_cut.clone();
-        let server = serve(data.clone(), Some("\"v1\""), move |n, _, _| {
-            use std::sync::atomic::Ordering::SeqCst;
+        // One chunk: a single range, so the request sequence is fixed.
+        let server = serve(data.clone(), Some("\"v1\""), Some(TOTAL), move |n, _, _| {
             if n == 0 || gate.load(SeqCst) {
                 Reply::Full
             } else if !cut.swap(true, SeqCst) {
-                Reply::CutAfter(3 * 1024 * 1024)
+                Reply::CutAfter(3 * MIB)
             } else {
                 Reply::ServerError
             }
@@ -853,7 +1189,7 @@ mod tests {
             "the partial and its record must survive for the next attempt"
         );
 
-        healthy.store(true, std::sync::atomic::Ordering::SeqCst);
+        healthy.store(true, SeqCst);
         let before = server.ranges.lock().unwrap().len();
         api.download_to(Uuid::nil(), "big.bin", &dest)
             .await
@@ -862,10 +1198,9 @@ mod tests {
         assert_eq!(tokio::fs::read(&dest).await.unwrap(), data);
         assert_eq!(entries(dir.path()), vec!["big.bin".to_owned()]);
         let ranges = server.ranges.lock().unwrap().clone();
-        let resumed = &ranges[before + 1..];
         assert_eq!(
-            resumed,
-            &[(3 * 1024 * 1024, TOTAL - 1)],
+            &ranges[before + 1..],
+            &[(3 * MIB, TOTAL - 1)],
             "the resumed attempt must ask only for the bytes it lacks"
         );
     }
@@ -874,7 +1209,7 @@ mod tests {
     #[tokio::test]
     async fn a_changed_file_is_downloaded_from_scratch() {
         let data = payload(TOTAL);
-        let server = serve(data.clone(), Some("\"v2\""), |_, _, _| Reply::Full).await;
+        let server = serve(data.clone(), Some("\"v2\""), None, |_, _, _| Reply::Full).await;
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("big.bin");
         let url = format!(
@@ -890,11 +1225,7 @@ mod tests {
             url,
             total_len: TOTAL as u64,
             etag: "\"v1\"".to_owned(),
-            segments: vec![Segment {
-                start: 0,
-                pos: TOTAL as u64 - 10,
-                end: TOTAL as u64,
-            }],
+            segments: vec![segment(0, TOTAL as u64 - 10, TOTAL as u64)],
         };
         std::fs::write(&paths.state, serde_json::to_vec(&stale).unwrap()).unwrap();
 
@@ -905,8 +1236,7 @@ mod tests {
 
         assert_eq!(tokio::fs::read(&dest).await.unwrap(), data);
         assert_eq!(entries(dir.path()), vec!["big.bin".to_owned()]);
-        let ranges = server.ranges.lock().unwrap().clone();
-        assert_eq!(ranges[1], (0, TOTAL - 1), "must start over: {ranges:?}");
+        assert_eq!(server.fetches(), vec![(0, TOTAL - 1)], "must start over");
     }
 
     /// Without a validator nothing proves the next attempt sees the same
@@ -914,7 +1244,7 @@ mod tests {
     #[tokio::test]
     async fn without_an_etag_a_failure_leaves_no_scratch_files() {
         let data = payload(TOTAL);
-        let server = serve(data, None, |n, _, _| {
+        let server = serve(data, None, None, |n, _, _| {
             if n == 0 {
                 Reply::Full
             } else {

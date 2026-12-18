@@ -90,17 +90,6 @@ const TRANSFER_MAX_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 /// Worst-case sustained throughput assumed when sizing a transfer deadline.
 const TRANSFER_MIN_BYTES_PER_SEC: u64 = 32 * 1024;
 
-/// `download_to` only fans out into parallel Range requests above this size —
-/// small files aren't worth the extra round trips.
-const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
-
-/// How many concurrent `Range` requests one file download fans out to. The
-/// server caches Telegram chunks independently and keyed per-chunk (see
-/// `ChunkCache`/`SingleFlight`), so distinct Range windows let it pull several
-/// Telegram chunks at once instead of the single-chunk-ahead prefetch a lone
-/// sequential GET gets.
-const PARALLEL_DOWNLOAD_PARTS: u64 = 4;
-
 /// Total deadline for transferring `bytes`, clamped to
 /// `[TRANSFER_MIN_TIMEOUT, TRANSFER_MAX_TIMEOUT]`.
 ///
@@ -409,14 +398,9 @@ impl SarcaApi {
             .and_then(|v| v.rsplit('/').next())
             .and_then(|v| v.parse::<u64>().ok())
             .with_context(|| format!("server omitted Content-Range for {}", dest.display()))?;
-        // The validator that lets an interrupted download resume: a server that
-        // predates it sends none, and then a failed download starts over.
-        let etag = probe
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| !v.starts_with("W/"))
-            .map(str::to_owned);
+        // The validator that lets an interrupted download resume, and the chunk
+        // size its ranges are split along.
+        let probed = download::ProbeInfo::from_headers(probe.headers());
         drop(probe);
 
         if total_len > MAX_DOWNLOAD_BYTES {
@@ -426,7 +410,7 @@ impl SarcaApi {
             );
         }
 
-        self.download_segmented(&url, total_len, etag, dest).await
+        self.download_segmented(&url, total_len, probed, dest).await
     }
 
     /// Writes `resp`'s body straight into a freshly created file at `path`
@@ -2228,75 +2212,6 @@ mod tests {
         assert!(
             !std::fs::symlink_metadata(&dest).unwrap().is_symlink(),
             "the link must have been replaced by a real file"
-        );
-    }
-
-    /// A file at (or above) `PARALLEL_DOWNLOAD_THRESHOLD_BYTES` must fan out
-    /// into concurrent `Range` GETs and reassemble them in byte order, with
-    /// no scratch part files left behind.
-    #[tokio::test]
-    async fn download_to_parallel_range_fetch_reassembles_bytes_in_order() {
-        const TOTAL: usize = PARALLEL_DOWNLOAD_THRESHOLD_BYTES as usize;
-        let expected: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_data = expected.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let data = server_data.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let range = req
-                        .lines()
-                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
-                        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_owned()));
-                    let (start, end) = range
-                        .as_deref()
-                        .and_then(|v| v.strip_prefix("bytes="))
-                        .and_then(|v| v.split_once('-'))
-                        .map(|(s, e)| (s.parse::<usize>().unwrap(), e.parse::<usize>().unwrap()))
-                        .unwrap_or((0, data.len() - 1));
-                    let end = end.min(data.len() - 1);
-                    let slice = &data[start..=end];
-                    let header = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        data.len(),
-                        slice.len()
-                    );
-                    let _ = sock.write_all(header.as_bytes()).await;
-                    let _ = sock.write_all(slice).await;
-                });
-            }
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("big.bin");
-
-        let api = SarcaApi::new(format!("http://{addr}"), "t");
-        api.download_to(Uuid::nil(), "big.bin", &dest)
-            .await
-            .expect("parallel download must succeed");
-
-        let got = tokio::fs::read(&dest).await.unwrap();
-        assert_eq!(
-            got, expected,
-            "parts must reassemble in the original byte order"
-        );
-
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name() != "big.bin")
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "temp part files must be cleaned up: {leftovers:?}"
         );
     }
 

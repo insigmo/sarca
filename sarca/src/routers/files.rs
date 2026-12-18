@@ -766,6 +766,7 @@ impl FilesRouter {
             headers_mut.insert(header::CONTENT_DISPOSITION, disposition);
             headers_mut.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
             headers_mut.insert(header::ETAG, etag);
+            headers_mut.insert(CHUNK_SIZE_HEADER, chunk_size.into());
             headers_mut.insert(header::CONTENT_LENGTH, "0".parse().unwrap());
             apply_user_content_headers(headers_mut, active);
             return Ok(response);
@@ -899,6 +900,7 @@ impl FilesRouter {
         headers_mut.insert(header::CONTENT_DISPOSITION, disposition);
         headers_mut.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
         headers_mut.insert(header::ETAG, etag);
+        headers_mut.insert(CHUNK_SIZE_HEADER, chunk_size.into());
         headers_mut.insert(header::CONTENT_LENGTH, content_length.to_string().parse().unwrap());
         if status == StatusCode::PARTIAL_CONTENT {
             headers_mut.insert(
@@ -1562,6 +1564,13 @@ pub(crate) async fn warm_first_chunk(
     .await
     .map(|_| ())
 }
+
+/// Response header naming the size of the Telegram chunks a file is stored
+/// in. A range that starts on a chunk boundary is the cheapest one to serve:
+/// it needs no chunk another range is also waiting for, so a client that
+/// splits a download at these boundaries pulls distinct chunks in parallel.
+/// Mirrored by `CHUNK_SIZE_HEADER` in the sync client's `api/download.rs`.
+const CHUNK_SIZE_HEADER: &str = "x-sarca-chunk-size";
 
 /// Strong `ETag` for the bytes a file row serves right now.
 ///
