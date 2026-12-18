@@ -4518,7 +4518,7 @@ dependencies = [
 
 [[package]]
 name = "sarca"
-version = "0.0.188"
+version = "0.0.191"
 dependencies = [
  "async-stream",
  "axum",
@@ -4568,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "sarca-client"
-version = "0.0.188"
+version = "0.0.191"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -4631,6 +4631,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "webpki-roots",
+ "windows-sys 0.61.2",
  "x509-parser",
 ]
 

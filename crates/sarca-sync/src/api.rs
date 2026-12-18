@@ -1,10 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use reqwest::{
     header::{CONTENT_RANGE, RANGE},
     multipart::{Form, Part},
@@ -17,6 +17,10 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::types::{ChangelogResponse, SnapshotResponse};
+
+mod download;
+
+pub use download::is_download_scratch_file;
 
 /// Whether the sync client was built to prefer HTTP/3 (reqwest `http3` + `reqwest_unstable`).
 pub const HTTP3_PREFERRED: bool = cfg!(all(feature = "http3-client", reqwest_unstable));
@@ -405,6 +409,14 @@ impl SarcaApi {
             .and_then(|v| v.rsplit('/').next())
             .and_then(|v| v.parse::<u64>().ok())
             .with_context(|| format!("server omitted Content-Range for {}", dest.display()))?;
+        // The validator that lets an interrupted download resume: a server that
+        // predates it sends none, and then a failed download starts over.
+        let etag = probe
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.starts_with("W/"))
+            .map(str::to_owned);
         drop(probe);
 
         if total_len > MAX_DOWNLOAD_BYTES {
@@ -414,112 +426,7 @@ impl SarcaApi {
             );
         }
 
-        if total_len < PARALLEL_DOWNLOAD_THRESHOLD_BYTES {
-            // Size is known and small — one more plain GET is cheaper than
-            // fanning out. `write_response_body`'s per-frame idle guard is what
-            // catches a dead connection during the long Telegram round trip.
-            let resp = self
-                .send_authed("GET", &url, |client, version| {
-                    client
-                        .get(&url)
-                        .version(version)
-                        .timeout(TRANSFER_MAX_TIMEOUT)
-                })
-                .await?
-                .error_for_status()?;
-            return self.write_response_atomically(resp, dest).await;
-        }
-
-        self.download_parallel(&url, total_len, dest).await
-    }
-
-    /// Fans a large download out into `PARALLEL_DOWNLOAD_PARTS` concurrent
-    /// `Range` GETs, each written to its own scratch file, then concatenates
-    /// the parts in order into `dest`. The server's per-chunk cache
-    /// deduplicates overlapping requests by Telegram chunk, not by byte
-    /// range, so distinct Range windows land on distinct chunks and are
-    /// fetched from Telegram at the same time instead of one-ahead.
-    async fn download_parallel(&self, url: &str, total_len: u64, dest: &Path) -> Result<()> {
-        let parts =
-            PARALLEL_DOWNLOAD_PARTS.min(total_len.div_ceil(PARALLEL_DOWNLOAD_THRESHOLD_BYTES));
-        let part_size = total_len.div_ceil(parts);
-        let ranges: Vec<(u64, u64)> = (0..parts)
-            .map(|i| {
-                let start = i * part_size;
-                let end = (start + part_size).min(total_len).saturating_sub(1);
-                (start, end)
-            })
-            .filter(|&(start, end)| start <= end)
-            .collect();
-
-        let part_paths: Vec<PathBuf> = (0..ranges.len())
-            .map(|idx| dest.with_extension(format!("sarca-part-{idx}-{}", Uuid::new_v4().simple())))
-            .collect();
-
-        let fetch_parts = ranges.iter().copied().zip(part_paths.iter().cloned()).map(
-            |((start, end), part_path)| {
-                let url = url.to_owned();
-                async move {
-                    let resp = self
-                        .send_authed("GET", &url, |client, version| {
-                            client
-                                .get(&url)
-                                .version(version)
-                                .header(RANGE, format!("bytes={start}-{end}"))
-                                .timeout(TRANSFER_MAX_TIMEOUT)
-                        })
-                        .await?
-                        .error_for_status()?;
-                    self.write_response_body(resp, &part_path).await
-                }
-            },
-        );
-
-        let fetched = futures::stream::iter(fetch_parts)
-            .buffer_unordered(part_paths.len().max(1))
-            .try_collect::<Vec<()>>()
-            .await;
-
-        if let Err(e) = fetched {
-            for p in &part_paths {
-                let _ = tokio::fs::remove_file(p).await;
-            }
-            return Err(e);
-        }
-
-        // Byte ranges concatenate in order to reproduce the original file —
-        // no container/codec is involved, so a plain streamed copy suffices.
-        let tmp = dest.with_extension(format!("sarca-part-{}", Uuid::new_v4().simple()));
-        let assemble = async {
-            let mut out = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .await
-                .with_context(|| format!("create {}", tmp.display()))?;
-            for part_path in &part_paths {
-                let mut part_file = tokio::fs::File::open(part_path)
-                    .await
-                    .with_context(|| format!("open {}", part_path.display()))?;
-                tokio::io::copy(&mut part_file, &mut out).await?;
-            }
-            out.flush().await?;
-            out.sync_all().await?;
-            drop(out);
-            // `rename` replaces a symlink at `dest` rather than following it.
-            tokio::fs::rename(&tmp, dest)
-                .await
-                .with_context(|| format!("write {}", dest.display()))
-        }
-        .await;
-
-        for p in &part_paths {
-            let _ = tokio::fs::remove_file(p).await;
-        }
-        if assemble.is_err() {
-            let _ = tokio::fs::remove_file(&tmp).await;
-        }
-        assemble
+        self.download_segmented(&url, total_len, etag, dest).await
     }
 
     /// Writes `resp`'s body straight into a freshly created file at `path`
@@ -1310,7 +1217,10 @@ pub fn failure_scope(err: &anyhow::Error) -> FailureScope {
         }
         // A response that went quiet says nothing about the file that happened
         // to be in flight — the next one is about to meet the same silence.
-        if cause.is::<TransferReadStalled>() || cause.is::<TransferTruncated>() {
+        if cause.is::<TransferReadStalled>()
+            || cause.is::<TransferTruncated>()
+            || cause.is::<download::RangeEndedEarly>()
+        {
             return FailureScope::Link;
         }
         if let Some(e) = cause.downcast_ref::<HttpStatusError>() {

@@ -64,6 +64,31 @@ pub fn is_media_file(path: &Path) -> bool {
     )
 }
 
+/// How long a download's scratch files may sit untouched before a scan
+/// deletes them. A partial waits here for its download to be retried; one
+/// this old belongs to a file that was deleted or replaced on the server and
+/// will never be asked for again, and it can be gigabytes.
+const ABANDONED_DOWNLOAD_AGE: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Deletes the download scratch file at `path` if nothing has written to it
+/// for [`ABANDONED_DOWNLOAD_AGE`]. Best effort: a file that cannot be read or
+/// removed is simply left for the next scan.
+fn remove_if_abandoned(path: &Path) {
+    let age = std::fs::symlink_metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok());
+    if age.is_some_and(|a| a >= ABANDONED_DOWNLOAD_AGE) {
+        match std::fs::remove_file(path) {
+            Ok(()) => debug!(path = %path.display(), "removed abandoned download"),
+            Err(e) => {
+                debug!(path = %path.display(), error = %e, "could not remove abandoned download")
+            }
+        }
+    }
+}
+
 /// Walks `root` collecting candidate files. Individual entry errors (e.g. a
 /// permission-denied subdirectory, or a file removed mid-walk) are logged and
 /// skipped rather than aborting the whole scan — a single flaky entry should
@@ -124,6 +149,11 @@ pub fn collect_fs_candidates(root: &Path, media_only: bool) -> Result<Vec<LocalC
             ft.is_file()
         };
         if !is_file {
+            continue;
+        }
+        // A download in flight, or waiting to resume, is not the user's file.
+        if crate::api::is_download_scratch_file(&path) {
+            remove_if_abandoned(&path);
             continue;
         }
         if media_only && !is_media_file(&path) {
@@ -213,6 +243,38 @@ mod tests {
         let got = collect_fs_candidates(&missing, true).unwrap();
         assert!(got.is_empty());
         assert!(missing.is_dir());
+    }
+
+    /// A folder binding uploads every file, so a download waiting to resume
+    /// must not be offered as one: it would reach the server half-written.
+    /// One left untouched for a week is deleted.
+    #[test]
+    fn collect_fs_candidates_skips_download_scratch_files_and_drops_old_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("keep.bin"), b"x").unwrap();
+        std::fs::write(root.join("fresh.mp4.sarca-dl"), b"y").unwrap();
+        std::fs::write(root.join("fresh.mp4.sarca-dl.json"), b"{}").unwrap();
+        let old = root.join("old.mp4.sarca-dl");
+        std::fs::write(&old, b"z").unwrap();
+        let week_ago = std::time::SystemTime::now()
+            - ABANDONED_DOWNLOAD_AGE
+            - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(week_ago)
+            .unwrap();
+
+        let got = collect_fs_candidates(root, false).unwrap();
+        let names: Vec<&str> = got.iter().map(|c| c.relative_path.as_str()).collect();
+        assert_eq!(names, vec!["keep.bin"]);
+        assert!(
+            root.join("fresh.mp4.sarca-dl").exists(),
+            "a recent partial waits to resume"
+        );
+        assert!(!old.exists(), "an abandoned partial is deleted");
     }
 
     #[test]
