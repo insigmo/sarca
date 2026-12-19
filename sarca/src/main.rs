@@ -11,6 +11,7 @@ use sarca::{
     server::Server,
     services::{
         channel_health::ChannelHealthService,
+        dns_watchdog,
         import::ImportRunner,
         media_warmer,
         replication::ReplicationService,
@@ -203,6 +204,10 @@ async fn main() {
         config.telegram_rate_limit,
         Duration::from_secs(5),
     );
+
+    // A container that started before the host had DNS servers never gets them;
+    // exit so the restart policy brings it back with working resolvers.
+    dns_watchdog::spawn(&config.telegram_api_base_url, config.telegram_proxy_url.as_deref());
 
     let app_state = Arc::new(AppState::new(db, config.clone(), tx));
 

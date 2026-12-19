@@ -31,6 +31,15 @@ TELEGRAM_API_BASE_URL=https://api.telegram.org
 TELEGRAM_RATE_LIMIT=60
 TELEGRAM_CHUNK_SIZE_MB=20
 
+# Docker only. A container started before the host had DNS servers never gets
+# any, and every Telegram call fails. At start the container waits up to
+# DNS_WAIT_SECS for the Telegram host to resolve, and exits to be restarted if
+# Docker gave it fallback servers. While running, if lookups fail for
+# DNS_WATCHDOG_SECS while the network is up, the server exits so the container
+# restarts with fresh servers (0 turns this off).
+# DNS_WAIT_SECS=60
+# DNS_WATCHDOG_SECS=900
+
 # Ceiling on how many megabytes of received files may be waiting to go on to
 # Telegram at once. Clients hand a file off as soon as it is on disk here and go
 # straight on to the next one, so this is what paces a fast uplink against a

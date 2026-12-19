@@ -614,6 +614,46 @@ EOF
   fi
 }
 
+# Make dockerd wait at boot until the host has a DNS server, so containers it
+# starts get working resolvers (see docker/docker-wait-dns.conf). Best effort:
+# without systemd, or without root/sudo, print what to do instead.
+install_docker_dns_dropin() {
+  local dir="/etc/systemd/system/docker.service.d"
+  local target="${dir}/10-sarca-wait-dns.conf"
+  local tmp sudo_cmd=""
+  command -v systemctl >/dev/null 2>&1 || return 0
+  systemctl cat docker.service >/dev/null 2>&1 || return 0
+  tmp="$(mktemp)"
+  if ! curl -fsSL -H "Cache-Control: no-cache" "${RAW}/docker/docker-wait-dns.conf" -o "${tmp}"; then
+    rm -f "${tmp}"
+    echo "Warning: could not download docker/docker-wait-dns.conf; Docker may start before DNS at boot." >&2
+    return 0
+  fi
+  if [ -f "${target}" ] && cmp -s "${tmp}" "${target}"; then
+    rm -f "${tmp}"
+    return 0
+  fi
+  if [ "$(id -u)" -ne 0 ]; then
+    if command -v sudo >/dev/null 2>&1; then
+      sudo_cmd="sudo"
+    else
+      rm -f "${tmp}"
+      echo "Warning: not root and no sudo; to keep container DNS working after a reboot, install" >&2
+      echo "  ${RAW}/docker/docker-wait-dns.conf as ${target} and run: systemctl daemon-reload" >&2
+      return 0
+    fi
+  fi
+  echo "Installing ${target} (Docker waits for the host's DNS servers at boot)…"
+  if ${sudo_cmd} mkdir -p "${dir}" \
+    && ${sudo_cmd} install -m 0644 "${tmp}" "${target}" \
+    && ${sudo_cmd} systemctl daemon-reload; then
+    :
+  else
+    echo "Warning: could not install ${target}; Docker may start before DNS at boot." >&2
+  fi
+  rm -f "${tmp}"
+}
+
 install_docker() {
   need_cmd curl
   local dest="${PREFIX}"
@@ -652,6 +692,7 @@ install_docker() {
   rm -f "${dest}/docker/sarca-entrypoint.sh"
 
   need_cmd docker
+  install_docker_dns_dropin
   local tls_host
   tls_host="$(env_get_value "${dest}/sarca.conf" TLS_HOSTNAME)"
   echo

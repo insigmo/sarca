@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod backup;
 pub mod channel_health;
+pub mod dns_watchdog;
 pub mod favorites;
 pub mod files;
 pub mod import;
